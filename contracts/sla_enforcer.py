@@ -7,45 +7,42 @@ import json
 # -----------------------------------------------------------------------------
 # SLA AUTO-ENFORCER
 #
-# Core idea ("dies without GenLayer"):
-#   A customer and a SaaS / hosting provider lock funds into escrow alongside a
-#   Service Level Agreement written in PLAIN NATURAL LANGUAGE
-#   ("uptime >= 99.9% this month", "p1 tickets answered within 4 hours").
-#   At settlement, the contract reads the provider's PUBLIC evidence on-chain
-#   (status page, public uptime API, incident history) via gl.nondet.web.render,
-#   and an AI jury (gl.nondet.exec_prompt) judges - subjectively - whether the
-#   SLA was met. The escrow then auto-releases to the provider, or pays a
-#   penalty to the customer, with no lawyers and no manual reconciliation.
+# Customer + provider lock funds into escrow against a natural-language SLA.
+# At settlement, the contract reads the provider's public evidence page on-chain
+# (gl.nondet.web.render) and an AI jury (gl.nondet.exec_prompt) decides
+# whether the SLA was MET / BREACHED / UNCLEAR. Escrow releases automatically:
+# MET  -> full escrow to provider
+# BREACHED -> penalty share to customer, remainder to provider
+# UNCLEAR  -> full refund to customer (no penalty assessed)
 #
-#   Solidity cannot read a status page and interpret "was 99.9% uptime actually
-#   met, accounting for the maintenance-window clause?". The judgement IS the
-#   product.
+# Solidity cannot read a status page and interpret whether "99.9% uptime
+# accounting for the maintenance carve-out" was met. That subjective judgement
+# over live web evidence IS the enforcement.
 # -----------------------------------------------------------------------------
 
 
-# Status of an escrow agreement.
-STATUS_ACTIVE = u8(0)       # funded, awaiting settlement
-STATUS_MET = u8(1)          # SLA met -> released to provider
-STATUS_BREACHED = u8(2)     # SLA breached -> penalty paid to customer
-STATUS_UNCLEAR = u8(3)      # evidence insufficient -> funds returned to customer
+STATUS_ACTIVE = u8(0)
+STATUS_MET = u8(1)
+STATUS_BREACHED = u8(2)
+STATUS_UNCLEAR = u8(3)
 
 
 @allow_storage
 class Agreement:
-    customer: Address          # who is owed the service (funds the escrow)
-    provider: Address          # who must meet the SLA
-    sla_text: str              # the SLA, in natural language
-    evidence_url: str          # public page the jury will read at settlement
-    escrow: u256               # total locked funds
-    penalty_bps: u256          # penalty share to customer on breach (basis pts)
-    settle_after: u256         # unix seconds; settlement allowed at/after this
+    customer: Address
+    provider: Address
+    sla_text: str
+    evidence_url: str
+    escrow: u256
+    penalty_bps: u256
+    settle_after: u256
     status: u8
-    reason: str                # AI's natural-language justification
+    reason: str
     settled: bool
+    created_at: u256
 
 
 class Contract(gl.Contract):
-    # storage (TreeMap/DynArray auto-init empty — never reassign in __init__)
     agreements: TreeMap[str, Agreement]
     agreement_ids: DynArray[str]
     owner: Address
@@ -53,11 +50,17 @@ class Contract(gl.Contract):
     def __init__(self):
         self.owner = gl.message.sender_address
 
-    # -- helpers ---------------------------------------------------------------
     def _exists(self, agreement_id: str) -> bool:
         return agreement_id in self.agreements
 
-    # -- writes ------------------------------------------------------------------
+    def _now(self) -> int:
+        try:
+            return int(gl.vm.get_timestamp().timestamp())
+        except Exception:
+            from datetime import datetime as _dt
+            dt_str = gl.message_raw["datetime"].replace("Z", "+00:00")
+            return int(_dt.fromisoformat(dt_str).timestamp())
+
     @gl.public.write.payable
     def create_agreement(
         self,
@@ -68,17 +71,15 @@ class Contract(gl.Contract):
         penalty_bps: int,
         settle_after: int,
     ) -> None:
-        """
-        Customer creates and funds an escrow against an SLA. The attached value
-        is the escrow. `penalty_bps` (0..10000) is the share routed to the
-        customer if the SLA is breached; the remainder still goes to the
-        provider. `settle_after` is a unix timestamp gate.
-        """
         if self._exists(agreement_id):
             raise Exception("agreement_id already exists")
+        if len(agreement_id) == 0 or len(agreement_id) > 64:
+            raise Exception("agreement_id must be 1..64 chars")
         if len(sla_text) == 0:
             raise Exception("sla_text must not be empty")
-        if not evidence_url.startswith("http"):
+        if len(sla_text) > 2000:
+            raise Exception("sla_text must be <= 2000 chars")
+        if not (evidence_url.startswith("http://") or evidence_url.startswith("https://")):
             raise Exception("evidence_url must be an http(s) URL")
         if penalty_bps < 0 or penalty_bps > 10000:
             raise Exception("penalty_bps must be within 0..10000")
@@ -96,6 +97,7 @@ class Contract(gl.Contract):
         a.status = STATUS_ACTIVE
         a.reason = ""
         a.settled = False
+        a.created_at = u256(self._now())
 
         self.agreements[agreement_id] = a
         self.agreement_ids.append(agreement_id)
@@ -103,9 +105,8 @@ class Contract(gl.Contract):
     @gl.public.write
     def settle(self, agreement_id: str) -> None:
         """
-        Settle an agreement: read the provider's public evidence, let the AI jury
-        judge whether the SLA was met, then release escrow accordingly.
-        Callable by anyone once `settle_after` has passed (keepers welcome).
+        Anyone can trigger settlement once `settle_after` has passed. Runs the
+        AI jury and releases escrow per its verdict.
         """
         if not self._exists(agreement_id):
             raise Exception("unknown agreement_id")
@@ -114,27 +115,24 @@ class Contract(gl.Contract):
         if a.settled:
             raise Exception("agreement already settled")
 
-        from datetime import datetime as _dt
-        dt_str = gl.message_raw["datetime"].replace("Z", "+00:00")
-        now = int(_dt.fromisoformat(dt_str).timestamp())
+        now = self._now()
         if u256(now) < a.settle_after:
             raise Exception("too early to settle")
 
         url = a.evidence_url
         sla = a.sla_text
 
-        # -- non-deterministic block: read web + LLM verdict (Rule #7) --
-        def leader_fn() -> str:
+        # ---------------- non-deterministic audit ----------------
+        # Both leader and each validator run this. Verdict consensus checks
+        # the MEANING of the decision, not JSON shape.
+        def _audit() -> dict:
             try:
                 evidence = gl.nondet.web.render(url, mode="text")
             except Exception:
-                return json.dumps(
-                    {"verdict": "UNCLEAR", "reason": "evidence URL unreachable"}
-                )
-
+                return {"verdict": "UNCLEAR", "reason": "evidence URL unreachable"}
             evidence = evidence[:6000]
 
-            prompt = f"""You are an impartial SLA auditor in a decentralized jury.
+            prompt = f"""You are an impartial SLA auditor on a decentralized jury.
 
 SERVICE LEVEL AGREEMENT (judge against exactly this):
 \"\"\"{sla}\"\"\"
@@ -149,34 +147,64 @@ Rules:
 - Honour any explicit carve-outs in the SLA (e.g. scheduled maintenance windows).
 - "BREACHED" requires concrete evidence in the page that a threshold was missed.
 - If the evidence does not let you assess the SLA, answer "UNCLEAR".
-- Prefer measured data over marketing language.
+- Prefer measured data over marketing copy.
 
-Respond with STRICT JSON only, no markdown:
+Respond with STRICT JSON only, no markdown, no prose:
 {{"verdict": "MET" | "BREACHED" | "UNCLEAR", "reason": "<=240 chars"}}"""
 
-            return gl.nondet.exec_prompt(prompt, response_format="json")
+            try:
+                result = gl.nondet.exec_prompt(prompt, response_format="json")
+                if isinstance(result, str):
+                    result = json.loads(result)
+                v = result.get("verdict", "")
+                if v not in ("MET", "BREACHED", "UNCLEAR"):
+                    return {"verdict": "UNCLEAR", "reason": "invalid verdict"}
+                return {"verdict": v, "reason": str(result.get("reason", ""))[:240]}
+            except Exception:
+                return {"verdict": "UNCLEAR", "reason": "LLM output unparseable"}
+
+        def leader_fn() -> str:
+            return json.dumps(_audit())
 
         def validator_fn(leader_result) -> bool:
-            # Validators must agree on the MEANING of the verdict, not the shape
-            # (content consensus, not schema-only).
+            # Meaning consensus: re-run the audit, agree only if verdicts match.
+            # Reason wording is ignored on purpose.
             if not isinstance(leader_result, gl.vm.Return):
                 return False
+            payload = leader_result.calldata
             try:
-                data = json.loads(leader_result.calldata)
+                if isinstance(payload, str):
+                    leader = json.loads(payload)
+                elif isinstance(payload, dict):
+                    leader = payload
+                else:
+                    return False
+                leader_v = leader.get("verdict", "")
             except Exception:
                 return False
-            return data.get("verdict", "") in ("MET", "BREACHED", "UNCLEAR")
+            if leader_v not in ("MET", "BREACHED", "UNCLEAR"):
+                return False
+            try:
+                mine = _audit()
+                return mine.get("verdict", "") == leader_v
+            except Exception:
+                return False
 
-        raw = gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
+        # gl.vm.run_nondet is the recommended sandboxed API on py-genlayer 0.2.x.
+        # Fallback to run_nondet_unsafe only if the Studio build lacks it.
+        try:
+            raw = gl.vm.run_nondet(leader_fn, validator_fn)
+        except AttributeError:
+            raw = gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
 
-        # -- deterministic: parse + release funds --
+        # ---------------- deterministic settlement ----------------
         try:
             if isinstance(raw, dict):
                 decision = raw
             else:
                 decision = json.loads(raw)
         except Exception:
-            decision = {"verdict": "UNCLEAR", "reason": "unparseable verdict"}
+            decision = {"verdict": "UNCLEAR", "reason": "consensus payload unparseable"}
 
         verdict = decision.get("verdict", "UNCLEAR")
         a.reason = str(decision.get("reason", ""))[:240]
@@ -192,7 +220,6 @@ Respond with STRICT JSON only, no markdown:
                 gl.get_contract_at(a.provider).emit_transfer(value=total)
         elif verdict == "BREACHED":
             a.status = STATUS_BREACHED
-            # Split: penalty share to customer, remainder to provider.
             to_customer = u256(total * a.penalty_bps // u256(10000))
             to_provider = u256(total - to_customer)
             self.agreements[agreement_id] = a
@@ -201,13 +228,11 @@ Respond with STRICT JSON only, no markdown:
             if to_provider > u256(0):
                 gl.get_contract_at(a.provider).emit_transfer(value=to_provider)
         else:
-            # UNCLEAR -> refund the customer in full; no penalty assessed.
             a.status = STATUS_UNCLEAR
             self.agreements[agreement_id] = a
             if total > u256(0):
                 gl.get_contract_at(a.customer).emit_transfer(value=total)
 
-    # -- reads -------------------------------------------------------------------
     @gl.public.view
     def get_agreement(self, agreement_id: str) -> str:
         if not self._exists(agreement_id):
@@ -215,6 +240,7 @@ Respond with STRICT JSON only, no markdown:
         a = self.agreements[agreement_id]
         return json.dumps(
             {
+                "id": agreement_id,
                 "customer": a.customer.as_hex,
                 "provider": a.provider.as_hex,
                 "sla_text": a.sla_text,
@@ -225,6 +251,7 @@ Respond with STRICT JSON only, no markdown:
                 "status": int(a.status),
                 "reason": a.reason,
                 "settled": a.settled,
+                "created_at": str(a.created_at),
             }
         )
 
@@ -236,10 +263,37 @@ Respond with STRICT JSON only, no markdown:
             out.append(
                 {
                     "id": aid,
+                    "customer": a.customer.as_hex,
                     "provider": a.provider.as_hex,
                     "escrow": str(a.escrow),
+                    "penalty_bps": str(a.penalty_bps),
                     "status": int(a.status),
                     "settled": a.settled,
+                    "sla_preview": a.sla_text[:80],
                 }
             )
         return json.dumps(out)
+
+    @gl.public.view
+    def stats(self) -> str:
+        counts = {"active": 0, "met": 0, "breached": 0, "unclear": 0}
+        total_escrow = u256(0)
+        for aid in self.agreement_ids:
+            a = self.agreements[aid]
+            s = int(a.status)
+            if s == int(STATUS_ACTIVE):
+                counts["active"] += 1
+                total_escrow = u256(total_escrow + a.escrow)
+            elif s == int(STATUS_MET):
+                counts["met"] += 1
+            elif s == int(STATUS_BREACHED):
+                counts["breached"] += 1
+            elif s == int(STATUS_UNCLEAR):
+                counts["unclear"] += 1
+        return json.dumps(
+            {
+                "total": len(self.agreement_ids),
+                "counts": counts,
+                "active_escrow": str(total_escrow),
+            }
+        )
