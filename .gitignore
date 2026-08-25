@@ -1,6 +1,12 @@
 node_modules/
 dist/
 .env
+.env.local
+.vercel
+frontend/.env
+frontend/.env.local
+frontend/.vercel
 __pycache__/
 *.pyc
 .DS_Store
+package-lock.json

@@ -1,0 +1,17 @@
+{
+  "name": "sla-enforcer-scripts",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "scripts": {
+    "deploy": "tsx scripts/deploy.ts",
+    "seed": "tsx scripts/seed.ts"
+  },
+  "dependencies": {
+    "genlayer-js": "^1.1.8"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0",
+    "typescript": "^5.5.3"
+  }
+}
